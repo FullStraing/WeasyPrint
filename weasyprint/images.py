@@ -3,6 +3,8 @@
 import io
 import math
 import struct
+import threading
+from contextlib import contextmanager
 from hashlib import md5
 from io import BytesIO
 from itertools import chain, cycle, zip_longest
@@ -19,11 +21,33 @@ from .logger import LOGGER
 from .svg import SVG
 from .urls import URLFetchingError, fetch
 
-# Don’t crash when converting truncated images
-ImageFile.LOAD_TRUNCATED_IMAGES = True
-
 # Don’t use Ghostscript to render possibly dangerous EPS files.
 EpsImagePlugin.gs_binary = False
+
+_load_truncated_images_lock = threading.RLock()
+
+
+@contextmanager
+def _load_truncated_images():
+    """Load truncated images without changing Pillow’s global setting.
+
+    Pillow only exposes this as the process-wide
+    ``ImageFile.LOAD_TRUNCATED_IMAGES`` flag, with no per-image option, so
+    enable it only while WeasyPrint itself decodes an image and restore the
+    previous value afterwards. The lock serializes WeasyPrint’s own loads so
+    that concurrent renders cannot restore the flag while another one still
+    needs it; code outside WeasyPrint loading an image in the same short
+    window may still see the flag enabled, but importing WeasyPrint no longer
+    changes it permanently.
+
+    """
+    with _load_truncated_images_lock:
+        previous = ImageFile.LOAD_TRUNCATED_IMAGES
+        ImageFile.LOAD_TRUNCATED_IMAGES = True
+        try:
+            yield
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = previous
 
 
 class ImageLoadingError(ValueError):
@@ -121,15 +145,18 @@ class RasterImage:
         if dpi_ratio == 1:
             width, height = self.width, self.height
         else:
-            thumbnail = Image.open(io.BytesIO(self.image_data.data))
-            width = max(1, round(self.width * dpi_ratio))
-            height = max(1, round(self.height * dpi_ratio))
-            thumbnail.thumbnail((width, height))
-            image_file = io.BytesIO()
-            thumbnail.save(
-                image_file, format=thumbnail.format, optimize=self.optimize)
-            width, height = thumbnail.width, thumbnail.height
-            self.image_data = self.cache_image_data(image_file.getvalue())
+            # The stored data may be the original, possibly truncated image.
+            with _load_truncated_images():
+                thumbnail = Image.open(io.BytesIO(self.image_data.data))
+                width = max(1, round(self.width * dpi_ratio))
+                height = max(1, round(self.height * dpi_ratio))
+                thumbnail.thumbnail((width, height))
+                image_file = io.BytesIO()
+                thumbnail.save(
+                    image_file, format=thumbnail.format,
+                    optimize=self.optimize)
+                width, height = thumbnail.width, thumbnail.height
+                self.image_data = self.cache_image_data(image_file.getvalue())
 
         if self.mode in ('RGB', 'RGBA'):
             color_space = '/DeviceRGB'
@@ -172,13 +199,15 @@ class RasterImage:
             # Defaults to 1.
             extra['DecodeParms']['Colors'] = 3
         if self.mode in ('RGBA', 'LA'):
-            # Remove alpha channel from image
-            pillow_image = Image.open(io.BytesIO(self.image_data.data))
-            alpha = pillow_image.getchannel('A')
-            pillow_image = pillow_image.convert(self.mode[:-1])
-            png_data = self._get_png_data(pillow_image)
-            # Save alpha channel as mask
-            alpha_data = self._get_png_data(alpha)
+            # Remove alpha channel from image. The stored data may be the
+            # original, possibly truncated image.
+            with _load_truncated_images():
+                pillow_image = Image.open(io.BytesIO(self.image_data.data))
+                alpha = pillow_image.getchannel('A')
+                pillow_image = pillow_image.convert(self.mode[:-1])
+                png_data = self._get_png_data(pillow_image)
+                # Save alpha channel as mask
+                alpha_data = self._get_png_data(alpha)
             stream = self.cache_image_data(alpha_data, slot='streamalpha')
             extra['SMask'] = pydyf.Stream([stream], extra={
                 'Filter': '/FlateDecode',
@@ -195,8 +224,9 @@ class RasterImage:
                 'Interpolate': 'true' if interpolate else 'false',
             })
         else:
-            png_data = self._get_png_data(
-                Image.open(io.BytesIO(self.image_data.data)))
+            with _load_truncated_images():
+                png_data = self._get_png_data(
+                    Image.open(io.BytesIO(self.image_data.data)))
 
         return pydyf.Stream([self.cache_image_data(png_data, slot='stream')], extra)
 
@@ -310,7 +340,8 @@ def get_image_from_uri(cache, url_fetcher, options, url, forced_mime_type=None,
         # Try pillow for raster images, or for failing SVG
         if image is None:
             try:
-                pillow_image = Image.open(BytesIO(bytestring))
+                with _load_truncated_images():
+                    pillow_image = Image.open(BytesIO(bytestring))
             except Exception as raster_exception:
                 if mime_type == 'image/svg+xml':
                     # Tried SVGImage then Pillow for a SVG, abort
@@ -326,9 +357,12 @@ def get_image_from_uri(cache, url_fetcher, options, url, forced_mime_type=None,
                 # Store image id to enable cache in Stream.add_image
                 image_id = md5(url.encode(), usedforsecurity=False).hexdigest()
                 try:
-                    image = RasterImage(
-                        pillow_image, image_id, bytestring, response.path, cache,
-                        orientation, options)
+                    # RasterImage may decode the image (rotation, conversion
+                    # or re-encoding), so keep truncated images loadable.
+                    with _load_truncated_images():
+                        image = RasterImage(
+                            pillow_image, image_id, bytestring, response.path,
+                            cache, orientation, options)
                 except Exception as raster_exception:
                     raise ImageLoadingError from raster_exception
 
